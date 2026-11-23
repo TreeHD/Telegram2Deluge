@@ -3,7 +3,9 @@ package stream
 import (
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"tg-stream/internal/config"
 
@@ -14,12 +16,34 @@ import (
 )
 
 type Worker struct {
+	ID     int
 	Client *gotgproto.Client
+
+	active    int64 // in-flight pipes (atomic)
+	coolUntil int64 // unix nanos; worker is skipped for new work until then (atomic)
+}
+
+func (w *Worker) cooling(now time.Time) bool {
+	return atomic.LoadInt64(&w.coolUntil) > now.UnixNano()
+}
+
+// affinityTTL controls how long a message stays pinned to the same worker
+// after its last request. Players issue many Range requests for one video
+// (initial probe, moov atom at the tail, every seek); keeping them on a single
+// MTProto session avoids cold DC connections and inconsistent latency.
+const affinityTTL = 15 * time.Minute
+
+type affinity struct {
+	worker   int
+	lastUsed time.Time
 }
 
 type WorkerPool struct {
 	workers []*Worker
 	index   uint64
+
+	mu     sync.Mutex
+	sticky map[int]*affinity
 }
 
 func NewWorkerPool(cfg *config.Config, count int) (*WorkerPool, error) {
@@ -29,6 +53,7 @@ func NewWorkerPool(cfg *config.Config, count int) (*WorkerPool, error) {
 
 	pool := &WorkerPool{
 		workers: make([]*Worker, 0, count),
+		sticky:  make(map[int]*affinity),
 	}
 
 	for i := 0; i < count; i++ {
@@ -54,7 +79,7 @@ func NewWorkerPool(cfg *config.Config, count int) (*WorkerPool, error) {
 			break
 		}
 
-		pool.workers = append(pool.workers, &Worker{Client: client})
+		pool.workers = append(pool.workers, &Worker{ID: len(pool.workers), Client: client})
 		log.Printf("[pool] Worker %d started as @%s", i, client.Self.Username)
 	}
 
@@ -71,6 +96,8 @@ func NewWorkerPool(cfg *config.Config, count int) (*WorkerPool, error) {
 	if cfg.UploadChat != 0 && cfg.UploadChatAccessHash == 0 {
 		pool.resolveChannel(cfg.UploadChat)
 	}
+
+	go pool.gcAffinity()
 
 	return pool, nil
 }
@@ -104,19 +131,102 @@ func channelIDFromChatID(chatID int64) int64 {
 	return channelID
 }
 
-func (p *WorkerPool) Next() (*gotgproto.Client, int) {
-	workerCount := len(p.workers)
-	if workerCount == 0 {
-		return nil, -1
+// Acquire returns the worker pinned to messageID, assigning the least-loaded
+// healthy worker on first use. The caller must Release the worker when done.
+func (p *WorkerPool) Acquire(messageID int) *Worker {
+	if len(p.workers) == 0 {
+		return nil
 	}
 
-	for {
-		current := atomic.LoadUint64(&p.index)
-		next := current + 1
-		if atomic.CompareAndSwapUint64(&p.index, current, next) {
-			i := current % uint64(workerCount)
-			return p.workers[i].Client, int(i)
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if a, ok := p.sticky[messageID]; ok {
+		w := p.workers[a.worker]
+		if !w.cooling(now) {
+			a.lastUsed = now
+			atomic.AddInt64(&w.active, 1)
+			return w
 		}
+	}
+
+	w := p.pickLocked(now, nil)
+	p.sticky[messageID] = &affinity{worker: w.ID, lastUsed: now}
+	atomic.AddInt64(&w.active, 1)
+	return w
+}
+
+// Failover releases bad, puts it on cooldown, and returns a different worker
+// (now pinned to messageID). If no other worker exists, bad is returned again.
+func (p *WorkerPool) Failover(messageID int, bad *Worker, cooldown time.Duration) *Worker {
+	now := time.Now()
+	if cooldown > 0 {
+		atomic.StoreInt64(&bad.coolUntil, now.Add(cooldown).UnixNano())
+	}
+	atomic.AddInt64(&bad.active, -1)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	w := p.pickLocked(now, bad)
+	if w.ID != bad.ID {
+		log.Printf("[pool] msg %d: worker %d -> worker %d (cooldown %s)", messageID, bad.ID, w.ID, cooldown)
+	}
+	p.sticky[messageID] = &affinity{worker: w.ID, lastUsed: now}
+	atomic.AddInt64(&w.active, 1)
+	return w
+}
+
+func (p *WorkerPool) Release(w *Worker) {
+	if w != nil {
+		atomic.AddInt64(&w.active, -1)
+	}
+}
+
+// pickLocked chooses the healthy worker with the fewest in-flight pipes,
+// rotating the starting point so ties spread across workers. When every
+// candidate is cooling down, the one that recovers soonest is chosen.
+func (p *WorkerPool) pickLocked(now time.Time, exclude *Worker) *Worker {
+	n := len(p.workers)
+	start := int(atomic.AddUint64(&p.index, 1) % uint64(n))
+
+	var best, soonest *Worker
+	for k := 0; k < n; k++ {
+		w := p.workers[(start+k)%n]
+		if exclude != nil && w.ID == exclude.ID && n > 1 {
+			continue
+		}
+		if w.cooling(now) {
+			if soonest == nil || atomic.LoadInt64(&w.coolUntil) < atomic.LoadInt64(&soonest.coolUntil) {
+				soonest = w
+			}
+			continue
+		}
+		if best == nil || atomic.LoadInt64(&w.active) < atomic.LoadInt64(&best.active) {
+			best = w
+		}
+	}
+	if best != nil {
+		return best
+	}
+	if soonest != nil {
+		return soonest
+	}
+	return exclude
+}
+
+func (p *WorkerPool) gcAffinity() {
+	for {
+		time.Sleep(time.Minute)
+		now := time.Now()
+		p.mu.Lock()
+		for id, a := range p.sticky {
+			if now.Sub(a.lastUsed) > affinityTTL {
+				delete(p.sticky, id)
+			}
+		}
+		p.mu.Unlock()
 	}
 }
 

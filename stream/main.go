@@ -15,6 +15,8 @@ import (
 	"tg-stream/internal/config"
 	"tg-stream/internal/cors"
 	"tg-stream/internal/stream"
+
+	"github.com/gotd/td/tg"
 )
 
 var (
@@ -93,17 +95,24 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	worker, workerID := pool.Next()
+	// Pin all Range requests for the same message to one worker.
+	worker := pool.Acquire(messageID)
 	if worker == nil {
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	pipeOwnsWorker := false
+	defer func() {
+		if !pipeOwnsWorker {
+			pool.Release(worker)
+		}
+	}()
 
 	mimeType := getMimeType(filename)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, url.PathEscape(filename)))
 	w.Header().Set("Content-Type", mimeType)
-	w.Header().Set("X-Worker", strconv.Itoa(workerID))
+	w.Header().Set("X-Worker", strconv.Itoa(worker.ID))
 
 	var start, end int64
 
@@ -132,7 +141,14 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pipe, err := stream.NewPipe(r.Context(), worker, location, start, end)
+	refresh := func(ctx context.Context) (tg.InputFileLocationClass, error) {
+		stream.InvalidateLocation(messageID)
+		loc, _, err := stream.ResolveFileLocation(ctx, resolver, cfg.UploadChat, messageID)
+		return loc, err
+	}
+
+	pipeOwnsWorker = true
+	pipe, err := stream.NewPipe(r.Context(), pool, messageID, worker, location, refresh, start, end)
 	if err != nil {
 		log.Printf("[stream] Pipe error: %v", err)
 		return

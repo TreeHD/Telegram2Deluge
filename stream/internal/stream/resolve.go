@@ -46,6 +46,14 @@ func setCachedLocation(messageID int, location tg.InputFileLocationClass, size i
 	locationCache[messageID] = cachedLocation{location: location, size: size, cachedAt: time.Now()}
 }
 
+// InvalidateLocation drops the cached location so the next resolve fetches a
+// fresh file_reference from Telegram.
+func InvalidateLocation(messageID int) {
+	locationCacheMu.Lock()
+	defer locationCacheMu.Unlock()
+	delete(locationCache, messageID)
+}
+
 func init() {
 	go func() {
 		for {
