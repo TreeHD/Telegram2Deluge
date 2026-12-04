@@ -1,0 +1,25 @@
+name: Orchestrator bridge verification
+on:
+  push:
+    branches: [feature/orchestrator-phase3-bridge]
+  pull_request:
+    branches: [main]
+    paths: ["bot/**", ".github/workflows/orchestrator-verify.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: bot/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npx tsx --test tests/orchestrator.test.ts

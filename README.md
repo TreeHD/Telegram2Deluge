@@ -207,3 +207,8 @@ MIT
 HTTP／HTTPS 連結在背景處理，下載期間 Bot 仍可接收指令。最多同時處理 3 個連結，額滿時會提示稍後重試。每次 HTTP 傳輸上限為 30 分鐘；失敗時清除未完成的檔案。一般檔案使用獨立任務目錄，完成後接入既有上傳流程。背景下載不會在 Bot 重啟後自動續傳。
 
 qBittorrent 處理 torrent／magnet；一般 HTTP 檔案直鏈由 Bot 下載。測試：在 `bot/` 執行 `node --import tsx --test tests/url.test.ts`。
+
+
+## Optional Netoro Orchestrator integration
+
+See [Orchestrator bridge](docs/orchestrator-bridge.md). Disabled by default; existing bot workflow is unchanged.
