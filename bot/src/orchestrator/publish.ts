@@ -10,12 +10,13 @@ type State = "queued" | "uploading" | "retryable" | "netoro_pending" | "reconcil
 type Job = { id: string; status: State; media_id: string | null; source_id: string | null; lease_until: number | null };
 type FileReceipt = { state: "sending" | "sent"; name: string; bytes: number; message_id: number | null };
 type MediaFile = ReturnType<ApprovedDownloads["publicationInput"]>["files"][number];
-type Playlist = { title: string; type: "movie" | "series"; season?: number; label: string; urls: string[] };
+type Playlist = { title: string; type: "movie" | "series"; season?: number; tmdbId?: number; label: string; urls: string[] };
 type Ports = {
   send(file: string, name: string): Promise<number>;
   streamUrl(messageId: number, name: string): string;
   verifyStream(url: string, bytes: number): Promise<void>;
-  import(playlist: string, details: Playlist): Promise<string>;
+  seriesTarget?(title: string, tmdbId?: number, season?: number): Promise<string | undefined>;
+  import(playlist: string, details: Playlist & { targetId?: string }): Promise<string>;
   reconcile(details: Playlist, knownId?: string): Promise<{ id: string; sourceId: string } | undefined>;
 };
 const UPLOAD_LEASE = 32 * 60_000;
@@ -85,9 +86,9 @@ export class ApprovedPublisher {
         await this.ports.verifyStream(url, receipt.bytes);
         uploaded.push({ filename: receipt.name, url });
       }
-      const { title, type, season } = input.source;
+      const { title, type, season, tmdbId } = input.source;
       const label = `orchestrator-${id}`;
-      const playlist = { title, type, season, label, urls: uploaded.map(file => file.url) };
+      const playlist = { title, type, season, tmdbId, label, urls: uploaded.map(file => file.url) };
       await this.publishPlaylist(id, playlist, uploaded, reconcileOnly);
     } catch {
       this.setStatus(id,reconcileOnly || this.read(id)?.status === "netoro_pending" ? "netoro_pending" : "retryable");
@@ -157,8 +158,9 @@ export class ApprovedPublisher {
   private async publishPlaylist(id: string, playlist: Playlist, uploaded: { filename: string; url: string }[], reconcileOnly: boolean) {
     let evidence = await this.ports.reconcile(playlist,this.read(id)?.media_id ?? undefined);
     if (!evidence && !reconcileOnly) {
-      this.db.prepare("UPDATE orchestrator_publications SET status='netoro_pending' WHERE id=?").run(id);
-      const mediaId = await this.ports.import(buildVideoPlaylist(uploaded),playlist);
+      const targetId = playlist.type === "series" ? await this.ports.seriesTarget?.(playlist.title,playlist.tmdbId,playlist.season) : undefined;
+      this.db.prepare("UPDATE orchestrator_publications SET status='netoro_pending',media_id=? WHERE id=?").run(targetId ?? null,id);
+      const mediaId = await this.ports.import(buildVideoPlaylist(uploaded),{ ...playlist, targetId });
       this.db.prepare("UPDATE orchestrator_publications SET media_id=? WHERE id=?").run(mediaId,id);
       evidence = await this.ports.reconcile(playlist,mediaId);
     }

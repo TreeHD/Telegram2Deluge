@@ -12,7 +12,7 @@ import { ApprovedDownloads } from "./orchestrator/tasks.js";
 import { ApprovedPublisher } from "./orchestrator/publish.js";
 import { generateStreamUrl } from "./stream/index.js";
 import { uploadToTelegram } from "./storage/telegram.js";
-import { findPublishedPlaylist, isNetoroEnabled, uploadM3u8ToNetoro } from "./netoro/index.js";
+import { findPublishedPlaylist, findSeriesTarget, isNetoroEnabled, uploadM3u8ToNetoro } from "./netoro/index.js";
 import { Api } from "grammy";
 import { db } from "./db/index.js";
 import type { PipelineSnapshot } from "./orchestrator/status.js";
@@ -112,6 +112,7 @@ async function main() {
                 if (!response.bodyUsed) await response.body?.cancel();
               }
             },
+            seriesTarget: findSeriesTarget,
             import: async (playlist,details) => (await uploadM3u8ToNetoro(playlist,details.title,details)).id,
             reconcile: ({title,type,label,urls}, knownId) => findPublishedPlaylist(title,type,label,urls,knownId),
           },gpuRoot);

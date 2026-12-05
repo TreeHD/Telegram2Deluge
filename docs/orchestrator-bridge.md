@@ -116,7 +116,9 @@ The machine-only routes `POST` and `GET /v1/tasks/{uuid}/publication` start
 and inspect publication. Telegram receipts are stored per file. The service
 checks the first byte and expected total size using the existing signed stream
 route, then writes an M3U playlist to Netoro and reads back its source and
-entries. Only `completed` exposes a media ID and source ID. Signed URLs and
+entries. An approved season can append a source when the existing series has
+the same TMDB ID and does not yet contain that season. Only `completed`
+exposes a media ID and source ID. Signed URLs and
 Telegram receipts stay on the host.
 
 After a lost Telegram response, `reconciliation_required` needs operator

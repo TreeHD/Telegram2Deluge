@@ -187,3 +187,33 @@ test("ambiguous Telegram response requires reconciliation without resending", as
   assert.equal(publisher.start(id).status,"reconciliation_required");
   assert.equal(attempts,1);
 });
+
+test("publishes a new season into the verified existing series", async t => {
+  const catalogEntry = { ...raw, type:"series", tmdbId:42, season:2 };
+  const { db, tasks, request, fixtureRoot } = await setup(t,catalogEntry);
+  await writeFile(path.join(fixtureRoot,name),fixture);
+  tasks.submit(request);
+  await waitFor(tasks,id,"downloaded");
+  const existing="00000000-0000-4000-8000-000000000003";
+  const sourceId="00000000-0000-4000-8000-000000000004";
+  let imported=false;
+  const publisher=new ApprovedPublisher(db,tasks,{
+    send: async () => 1,
+    streamUrl: () => "https://stream.example/signed-fixture",
+    verifyStream: async () => {},
+    seriesTarget: async (title, tmdbId, season) => {
+      assert.equal(title,catalogEntry.title);
+      assert.equal(tmdbId,42);
+      assert.equal(season,2);
+      return existing;
+    },
+    import: async (_playlist, details) => {
+      assert.equal(details.targetId,existing);
+      imported=true;
+      return existing;
+    },
+    reconcile: async (_details,knownId) => imported && knownId===existing ? {id:existing,sourceId} : undefined,
+  });
+  publisher.start(id);
+  assert.equal((await waitForPublication(publisher,"completed")).source_id,sourceId);
+});
