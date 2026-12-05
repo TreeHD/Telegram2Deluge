@@ -5,11 +5,12 @@ import { Transform } from "node:stream";
 import type { Database } from "better-sqlite3";
 import { writeDownload } from "../storage/download.js";
 import { type ApprovedFile, type ApprovedSource, type taskSettings, SOURCE_ID, TASK_ID } from "./catalog.js";
+import { probeMedia, type MediaProbe } from "./media.js";
 
 const TRANSFER_TIMEOUT = 30 * 60 * 1000;
 const LEASE_TIME = TRANSFER_TIMEOUT + 60_000;
 type State = "submitted" | "downloading" | "downloaded" | "failed" | "cancelled";
-type Row = { id: string; source_id: string; revision: string; status: State; version: number; lease: string | null; lease_until: number | null };
+type Row = { id: string; source_id: string; revision: string; status: State; version: number; lease: string | null; lease_until: number | null; probe_json: string | null };
 
 export class TaskError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -31,7 +32,7 @@ function checkTransfer(file: ApprovedFile) {
   } };
 }
 
-async function openFile(name: string) {
+export async function openStagedFile(name: string) {
   const handle = await fs.open(name, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!(await handle.stat()).isFile()) throw Error("Expected a regular file");
@@ -56,6 +57,7 @@ export class ApprovedDownloads {
     private settings: ReturnType<typeof taskSettings>,
     private reportError: () => void,
     private fetchSource = fetch,
+    private probe = probeMedia,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS orchestrator_downloads (
       id TEXT PRIMARY KEY,
@@ -67,13 +69,15 @@ export class ApprovedDownloads {
       lease TEXT,
       lease_until INTEGER
     );`);
+    const columns = db.prepare("PRAGMA table_info(orchestrator_downloads)").all() as { name: string }[];
+    if (!columns.some(column => column.name === "probe_json")) db.exec("ALTER TABLE orchestrator_downloads ADD COLUMN probe_json TEXT");
   }
 
   source(id: string) {
     const approved = this.settings.catalog.get(id);
     if (!approved) throw new TaskError(404, "Approved source not found");
-    const { title, type, tmdbId, season, revision } = approved;
-    return { id, title, type, tmdb_id: tmdbId, season, revision };
+    const { title, type, tmdbId, season, year, revision } = approved;
+    return { id, title, type, tmdb_id: tmdbId, season, year, revision };
   }
 
   submit(value: unknown) {
@@ -101,7 +105,8 @@ export class ApprovedDownloads {
   status(id: string) {
     const row = this.read(id);
     if (!row) throw new TaskError(404, "Task not found");
-    if (row.status === "submitted" || (row.status === "downloading" && (row.lease_until ?? 0) <= Date.now())) this.wake();
+    if (row.status === "submitted" || (row.status === "downloading" && (row.lease_until ?? 0) <= Date.now()) ||
+        (row.status === "downloaded" && row.probe_json === null)) this.wake();
     return this.snapshot(row);
   }
 
@@ -113,6 +118,18 @@ export class ApprovedDownloads {
     if (row.status !== "cancelled") throw new TaskError(409, "Task is terminal");
     if (this.current?.id === id) this.current.abort.abort();
     return this.snapshot(row);
+  }
+
+  publicationInput(id: string) {
+    const row = this.read(id);
+    if (!row || row.status !== "downloaded") throw new TaskError(409, "Download is not ready");
+    const source = this.settings.catalog.get(row.source_id);
+    if (!source || row.revision !== source.revision) throw new TaskError(409, "Approved source revision changed");
+    const probes = this.probes(row);
+    if (probes.length !== source.files.length) throw new TaskError(409, "Task has no verified media probe");
+    return { source, files: source.files.map((file, index) => ({
+      ...file, path: `${id}/${file.name}`, probe: probes[index], local: path.join(this.settings.stageRoot, id, file.name),
+    })) };
   }
 
   wake() {
@@ -128,10 +145,16 @@ export class ApprovedDownloads {
   private snapshot(row: Row) {
     const source = this.settings.catalog.get(row.source_id);
     if (row.status === "downloaded" && source?.revision !== row.revision) throw new TaskError(409, "Approved source revision changed");
-    const files = row.status === "downloaded" ? source?.files.map(({ name, bytes, sha256 }) =>
-      ({ path: `${row.id}/${name}`, bytes, sha256 })) : undefined;
-    return { id: row.id, source_id: row.source_id, status: row.status, version: row.version,
+    const status = row.status === "downloaded" && row.probe_json === null ? "downloading" : row.status;
+    const probes = this.probes(row);
+    const files = status === "downloaded" ? source?.files.map(({ name, bytes, sha256 }, index) =>
+      ({ path: `${row.id}/${name}`, bytes, sha256, probe: probes[index] })) : undefined;
+    return { id: row.id, source_id: row.source_id, status, version: row.version,
       event_id: `${row.id}:${row.version}`, files };
+  }
+
+  private probes(row: Row): MediaProbe[] {
+    return row.probe_json ? JSON.parse(row.probe_json) as MediaProbe[] : [];
   }
 
   private claim() {
@@ -140,6 +163,7 @@ export class ApprovedDownloads {
     return this.db.prepare(`UPDATE orchestrator_downloads
       SET status='downloading',version=version+1,lease=?,lease_until=?
       WHERE id=(SELECT id FROM orchestrator_downloads WHERE status='submitted' OR (status='downloading' AND lease_until<=?)
+        OR (status='downloaded' AND probe_json IS NULL)
         ORDER BY created_at,id LIMIT 1)
         AND NOT EXISTS (SELECT 1 FROM orchestrator_downloads WHERE status='downloading' AND lease_until>?)
       RETURNING *`).get(lease, now + LEASE_TIME, now, now) as Row | undefined;
@@ -151,18 +175,19 @@ export class ApprovedDownloads {
       this.current = { id: row.id, abort };
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(TRANSFER_TIMEOUT)]);
       let status: State = "failed";
+      let probes: MediaProbe[] | undefined;
       try {
         const source = this.settings.catalog.get(row.source_id);
         if (!source || source.revision !== row.revision) throw Error("Catalog revision changed");
-        await this.stage(row, source, signal);
+        probes = await this.stage(row, source, signal);
         status = "downloaded";
       } catch {
         if (!abort.signal.aborted) this.reportError();
       } finally {
         this.current = undefined;
       }
-      this.db.prepare(`UPDATE orchestrator_downloads SET status=?,version=version+1,lease=NULL,lease_until=NULL
-        WHERE id=? AND status='downloading' AND lease=?`).run(status, row.id, row.lease);
+      this.db.prepare(`UPDATE orchestrator_downloads SET status=?,version=version+1,lease=NULL,lease_until=NULL,probe_json=?
+        WHERE id=? AND status='downloading' AND lease=?`).run(status, probes ? JSON.stringify(probes) : null, row.id, row.lease);
     }
   }
 
@@ -176,7 +201,7 @@ export class ApprovedDownloads {
       if (!previous.isDirectory() || previous.isSymbolicLink()) throw Error("Unexpected staging directory");
       // Recover after an atomic rename succeeded before the state commit.
       await this.verifyPublished(target, source, signal);
-      return;
+      return this.probeFiles(target, source, signal);
     }
     const partial = path.join(this.settings.stageRoot, `.${row.id}.${row.lease}.partial`);
     const free = await fs.statfs(this.settings.stageRoot, { bigint: true });
@@ -193,26 +218,34 @@ export class ApprovedDownloads {
           if (!response.ok || !response.body) throw Error("Approved source unavailable");
           await writeDownload(response.body, destination, { verify: check.stream, signal });
         } else {
-          const handle = await openFile(path.join(this.settings.fixtureRoot!, file.name));
+          const handle = await openStagedFile(path.join(this.settings.fixtureRoot!, file.name));
           try { await writeDownload(handle.createReadStream({ autoClose: false }), destination, { verify: check.stream, signal }); }
           finally { await handle.close(); }
         }
         check.verify();
         await syncFile(destination);
       }
+      const probes = await this.probeFiles(partial, source, signal);
       await syncFile(partial);
       signal.throwIfAborted();
       if (this.read(row.id)?.lease !== row.lease) throw Error("Transfer lease changed");
       await fs.rename(partial, target);
       await syncFile(this.settings.stageRoot);
+      return probes;
     } finally {
       await fs.rm(partial, { recursive: true, force: true });
     }
   }
 
+  private async probeFiles(root: string, source: ApprovedSource, signal: AbortSignal) {
+    const probes: MediaProbe[] = [];
+    for (const { name, bytes } of source.files) probes.push(await this.probe(path.join(root, name), bytes, signal));
+    return probes;
+  }
+
   private async verifyPublished(target: string, source: ApprovedSource, signal: AbortSignal) {
     for (const file of source.files) {
-      const handle = await openFile(path.join(target, file.name));
+      const handle = await openStagedFile(path.join(target, file.name));
       try {
         const hash = createHash("sha256");
         if ((await handle.stat()).size !== file.bytes) throw Error("Staged file size mismatch");

@@ -23,9 +23,10 @@ export async function uploadToTelegram(
   chatId: number,
   filePath: string,
   replyToMessageId?: number,
-  onProgress?: (progress: UploadProgress) => void
+  onProgress?: (progress: UploadProgress) => void,
+  options?: { filename: string; document: boolean }
 ): Promise<UploadResult> {
-  const filename = path.basename(filePath);
+  const filename = options?.filename ?? path.basename(filePath);
   const fileSize = fs.statSync(filePath).size;
   const sizeMb = (fileSize / 1024 / 1024).toFixed(0);
 
@@ -39,7 +40,7 @@ export async function uploadToTelegram(
     opts.reply_to_message_id = replyToMessageId;
   }
 
-  const msg = await withRetry(async () => {
+  const send = async () => {
     let uploaded = 0;
     const startedAt = Date.now();
     let lastProgressAt = 0;
@@ -63,13 +64,16 @@ export async function uploadToTelegram(
       }
     })();
     const inputFile = new InputFile(countedStream, filename);
-    if (isVideoFile(filePath)) {
+    if (!options?.document && isVideoFile(filePath)) {
       opts.supports_streaming = true;
       return api.sendVideo(chatId, inputFile, opts);
     } else {
       return api.sendDocument(chatId, inputFile, opts);
     }
-  }, `uploadToTelegram:${filename}`);
+  };
+  // Automated publication writes a durable intent before sending. A lost
+  // response needs reconciliation before the same bytes can be sent again.
+  const msg = options ? await send() : await withRetry(send, `uploadToTelegram:${filename}`);
 
   let fileId = "";
   const m = msg as any;
@@ -79,7 +83,7 @@ export async function uploadToTelegram(
     fileId = m.document.file_id;
   }
 
-  logger.info({ filename, messageId: msg.message_id, fileId }, "Uploaded to Telegram");
+  if (!options) logger.info({ filename, messageId: msg.message_id, fileId }, "Uploaded to Telegram");
   return { messageId: msg.message_id, chatId, fileId };
 }
 

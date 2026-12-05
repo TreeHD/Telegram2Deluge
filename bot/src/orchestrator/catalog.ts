@@ -11,7 +11,7 @@ const MEDIA_EXTENSIONS = new Set([".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts"
 
 export type ApprovedFile = { name: string; bytes: number; sha256: string; sourcePath?: string };
 export type ApprovedSource = {
-  id: string; title: string; type: "movie" | "series"; tmdbId?: number; season?: number;
+  id: string; title: string; type: "movie" | "series"; tmdbId?: number; season?: number; year?: number;
   rightsReference: string; files: ApprovedFile[]; revision: string;
 };
 
@@ -38,12 +38,13 @@ export function readCatalog(raw: unknown, origin?: URL) {
   if (!Array.isArray(raw) || raw.length > 1000) throw Error("Invalid approved catalog");
   const catalog = new Map<string, ApprovedSource>();
   for (const item of raw) {
-    const { id, title, type, tmdbId, season, rightsReference, files } = object(item);
+    const { id, title, type, tmdbId, season, year, rightsReference, files } = object(item);
     if (typeof id !== "string" || !SOURCE_ID.test(id) || catalog.has(id) ||
         typeof title !== "string" || title !== title.trim() || !title || title.length > 200 || /[\x00-\x1f]/.test(title) ||
         (type !== "movie" && type !== "series") || typeof rightsReference !== "string" || !rightsReference.trim() ||
         rightsReference.length > 300 || !Array.isArray(files) || files.length < 1 || files.length > 20 ||
         (tmdbId !== undefined && (typeof tmdbId !== "number" || !Number.isSafeInteger(tmdbId) || tmdbId < 1)) ||
+        (year !== undefined && (typeof year !== "number" || !Number.isInteger(year) || year < 1900 || year > 2100)) ||
         (season !== undefined && (type !== "series" || typeof season !== "number" || !Number.isInteger(season) || season < 0 || season > 999))) {
       throw Error("Invalid approved source");
     }
@@ -51,7 +52,7 @@ export function readCatalog(raw: unknown, origin?: URL) {
     if (new Set(approved.map(f => f.name)).size !== approved.length ||
         approved.reduce((bytes, file) => bytes + file.bytes, 0) > MAX_TASK_BYTES ||
         (approved.some(file => file.sourcePath) && !origin)) throw Error("Invalid approved file set");
-    const source = { id, title, type, tmdbId, season, rightsReference, files: approved } as const;
+    const source = { id, title, type, tmdbId, season, year, rightsReference, files: approved } as const;
     const revision = createHash("sha256").update(JSON.stringify([source, origin?.origin])).digest("hex");
     catalog.set(id, { ...source, revision });
   }

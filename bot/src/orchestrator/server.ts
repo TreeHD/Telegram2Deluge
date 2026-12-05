@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { HASH, getDownloadSnapshot, type StatusDependencies } from "./status.js";
 import { SOURCE_ID, TASK_ID } from "./catalog.js";
 import { TaskError, type ApprovedDownloads } from "./tasks.js";
+import type { ApprovedPublisher } from "./publish.js";
 
 function send(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, {"content-type":"application/json; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});
@@ -22,7 +23,7 @@ async function readTaskBody(req: IncomingMessage) {
   catch { throw new TaskError(400, "Invalid task JSON"); }
 }
 
-export function createBridge(deps: StatusDependencies, tasks?: ApprovedDownloads) {
+export function createBridge(deps: StatusDependencies, tasks?: ApprovedDownloads, publisher?: ApprovedPublisher) {
   let active = 0;
   const server = createServer(async (req: IncomingMessage,res: ServerResponse) => {
     // cloudflared must validate the Access JWT using originRequest.access.
@@ -39,6 +40,11 @@ export function createBridge(deps: StatusDependencies, tasks?: ApprovedDownloads
           return send(res,400,{error:"Request body not supported"});
         }
         const id = url.slice("/v1/tasks/".length);
+        const publishId = id.endsWith("/publication") ? id.slice(0,-"/publication".length) : "";
+        if (publisher && url.startsWith("/v1/tasks/") && TASK_ID.test(publishId)) {
+          if (req.method === "POST") return send(res,202,publisher.start(publishId));
+          if (req.method === "GET") return send(res,200,publisher.status(publishId));
+        }
         if (url.startsWith("/v1/tasks/") && TASK_ID.test(id)) {
           if (req.method === "GET") return send(res,200,tasks.status(id));
           if (req.method === "DELETE") return send(res,200,tasks.cancel(id));

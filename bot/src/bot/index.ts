@@ -15,6 +15,7 @@ import { generateStreamUrl } from "../stream/index.js";
 import { uploadToR2, getPresignedUrl } from "../storage/r2.js";
 import { uploadToTelegram } from "../storage/telegram.js";
 import { isNetoroEnabled, uploadM3u8ToNetoro } from "../netoro/index.js";
+import { buildVideoPlaylist } from "../utils/m3u8.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -368,14 +369,11 @@ export function createBot(services: Services) {
             await sendMessage(bot.api, chatId, "沒有影片檔可入庫。");
             return;
           }
-          const lines = ["#EXTM3U"];
-          for (const v of videos) {
-            lines.push(`#EXTINF:-1,${v.filename}`);
-            lines.push(generateStreamUrl(v.message_id, v.filename));
-          }
+          const playlist = buildVideoPlaylist(videos.map(v => ({ filename: v.filename,
+            url: generateStreamUrl(v.message_id, v.filename) })));
           const title = getJobById(jobId)?.name || jobId;
           try {
-            const result = await withRetry(() => uploadM3u8ToNetoro(lines.join("\n") + "\n", title), "netoro_upload");
+            const result = await withRetry(() => uploadM3u8ToNetoro(playlist, title), "netoro_upload");
             await sendMessage(bot.api, chatId, `✅ 已入庫 Netoro: ${escapeHtml(result.title)} (${result.entry_count} 個項目)`);
           } catch (err) {
             logger.error(err, "Netoro upload failed");
