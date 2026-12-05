@@ -7,6 +7,8 @@ import { Pipeline } from "./pipeline/index.js";
 import { startCleanupScheduler, clearProcessingOnStartup } from "./cleanup/index.js";
 import fs from "node:fs";
 import { createBridge } from "./orchestrator/server.js";
+import { taskSettings } from "./orchestrator/catalog.js";
+import { ApprovedDownloads } from "./orchestrator/tasks.js";
 import { db } from "./db/index.js";
 import type { PipelineSnapshot } from "./orchestrator/status.js";
 
@@ -57,7 +59,7 @@ async function main() {
   monitor.start();
   logger.info("Download monitor started");
 
-  // Optional read-only integration. Failures must not stop the existing bot.
+  // Optional integration. Failures must not stop the existing bot.
   if (process.env.ORCHESTRATOR_BRIDGE_ENABLED === "true") {
     try {
       const port=Number(process.env.ORCHESTRATOR_BRIDGE_PORT || "8090");
@@ -66,13 +68,24 @@ async function main() {
         EXISTS(SELECT 1 FROM pending_actions a WHERE a.job_id=p.id) AS pending_action,
         (SELECT COUNT(*) FROM stream_files s WHERE s.job_id=p.id) AS stream_file_count
         FROM pipeline_jobs p WHERE p.torrent_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1`);
+      let tasks: ApprovedDownloads | undefined;
+      if (process.env.ORCHESTRATOR_TASKS_ENABLED === "true") {
+        try {
+          const { downloads, processing, queue } = config.paths;
+          const settings = taskSettings(process.env, [downloads, processing, queue]);
+          tasks = new ApprovedDownloads(db, settings, () => logger.warn("Orchestrator approved download failed"));
+          tasks.wake();
+        } catch {
+          logger.error("Approved downloads configuration invalid; bridge remains read only");
+        }
+      }
       const bridge=createBridge({
         getTorrentInfo: hash=>qb.getTorrentInfo(hash),
         getPipeline: hash=>query.get(hash) as PipelineSnapshot | undefined,
         isTracked: hash=>Boolean(monitor.getTracked(hash)),
-      });
+      }, tasks);
       bridge.on("error",()=>logger.error("Orchestrator bridge failed; existing bot remains active"));
-      bridge.listen(port,"127.0.0.1",()=>logger.info({port},"Read-only Orchestrator bridge started (loopback)"));
+      bridge.listen(port,"127.0.0.1",()=>logger.info({port, readOnly: !tasks},"Orchestrator bridge started (loopback)"));
       bridge.unref();
     } catch {
       logger.error("Orchestrator bridge configuration invalid; existing bot remains active");
