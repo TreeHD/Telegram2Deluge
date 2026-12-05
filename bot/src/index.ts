@@ -9,6 +9,11 @@ import fs from "node:fs";
 import { createBridge } from "./orchestrator/server.js";
 import { taskSettings } from "./orchestrator/catalog.js";
 import { ApprovedDownloads } from "./orchestrator/tasks.js";
+import { ApprovedPublisher } from "./orchestrator/publish.js";
+import { generateStreamUrl } from "./stream/index.js";
+import { uploadToTelegram } from "./storage/telegram.js";
+import { findPublishedPlaylist, isNetoroEnabled, uploadM3u8ToNetoro } from "./netoro/index.js";
+import { Api } from "grammy";
 import { db } from "./db/index.js";
 import type { PipelineSnapshot } from "./orchestrator/status.js";
 
@@ -69,6 +74,7 @@ async function main() {
         (SELECT COUNT(*) FROM stream_files s WHERE s.job_id=p.id) AS stream_file_count
         FROM pipeline_jobs p WHERE p.torrent_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1`);
       let tasks: ApprovedDownloads | undefined;
+      let publisher: ApprovedPublisher | undefined;
       if (process.env.ORCHESTRATOR_TASKS_ENABLED === "true") {
         try {
           const { downloads, processing, queue } = config.paths;
@@ -79,11 +85,45 @@ async function main() {
           logger.error("Approved downloads configuration invalid; bridge remains read only");
         }
       }
+      if (tasks && process.env.ORCHESTRATOR_PUBLISH_ENABLED === "true") {
+        try {
+          const netoro = new URL(config.netoro.url), stream = new URL(config.streamHost);
+          if (!isNetoroEnabled() || !process.env.STREAM_SECRET || !Number.isSafeInteger(config.uploadChatId) ||
+              config.uploadChatId === 0 || [netoro,stream].some(url => url.protocol !== "https:" ||
+                url.pathname !== "/" || url.username || url.password || url.search || url.hash)) {
+            throw Error("Missing publication settings");
+          }
+          const gpu = process.env.ORCHESTRATOR_GPU_OUTPUT_ROOT;
+          const gpuRoot = gpu ? fs.realpathSync(gpu) : undefined;
+          if (gpuRoot && !fs.statSync(gpuRoot).isDirectory()) throw Error("Invalid GPU output mount");
+          const publicationApi = new Api(config.botToken,{apiRoot:config.telegramApiRoot,timeoutSeconds:30*60});
+          publisher = new ApprovedPublisher(db,tasks,{
+            send: async (file,filename) => (await uploadToTelegram(publicationApi,config.uploadChatId,file,undefined,undefined,
+              { filename, document: true })).messageId,
+            streamUrl: generateStreamUrl,
+            verifyStream: async (url, bytes) => {
+              const response = await fetch(url,{ headers:{ range:"bytes=0-0" },redirect:"error",signal:AbortSignal.timeout(20_000) });
+              try {
+                if (response.status !== 206 || response.headers.get("content-range") !== `bytes 0-0/${bytes}` ||
+                    response.headers.get("content-length") !== "1" || (await response.arrayBuffer()).byteLength !== 1) {
+                  throw Error("Telegram stream evidence unavailable");
+                }
+              } finally {
+                if (!response.bodyUsed) await response.body?.cancel();
+              }
+            },
+            import: async (playlist,details) => (await uploadM3u8ToNetoro(playlist,details.title,details)).id,
+            reconcile: ({title,type,label,urls}, knownId) => findPublishedPlaylist(title,type,label,urls,knownId),
+          },gpuRoot);
+        } catch {
+          logger.error("Orchestrator publication configuration invalid; publication routes remain disabled");
+        }
+      }
       const bridge=createBridge({
         getTorrentInfo: hash=>qb.getTorrentInfo(hash),
         getPipeline: hash=>query.get(hash) as PipelineSnapshot | undefined,
         isTracked: hash=>Boolean(monitor.getTracked(hash)),
-      }, tasks);
+      }, tasks, publisher);
       bridge.on("error",()=>logger.error("Orchestrator bridge failed; existing bot remains active"));
       bridge.listen(port,"127.0.0.1",()=>logger.info({port, readOnly: !tasks},"Orchestrator bridge started (loopback)"));
       bridge.unref();

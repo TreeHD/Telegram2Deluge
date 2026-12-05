@@ -69,7 +69,8 @@ record the operator's evidence for each release.
 ```
 
 For a real entry, supply the exact byte count and SHA-256. For a series, include
-the `season` when applicable. You can include `tmdbId` for either media type.
+the `season` when applicable. Include `tmdbId` and `year` when the planned task
+specifies them.
 
 | Method | Route | Result |
 | --- | --- | --- |
@@ -93,3 +94,34 @@ until the downstream publish stage has verified the completed task.
 Disable `ORCHESTRATOR_TASKS_ENABLED` to restore the read-only routes after
 any active transfer has stopped. Keep the SQLite database and staged files
 when rolling back the deployment.
+
+## Automated publication
+
+Set `ORCHESTRATOR_PUBLISH_ENABLED=true` only on a validated task bridge.
+Configure the existing `UPLOAD_CHAT_ID`, `STREAM_HOST`, `STREAM_SECRET`,
+`NETORO_URL`, and `NETORO_TOKEN`. The two public service URLs must be HTTPS
+origins. The upload chat must also be the chat used by the stream server.
+
+The downloaded manifest includes per-file FFprobe results. A compatible
+individual file at or below 1,900,000,000 bytes can keep its original bytes.
+The initial direct-play policy accepts SDR H.264 in MP4 or MKV with compatible
+audio. The GPU stage uses H.264 for other SDR files and checks the actual
+duration, audio languages, subtitles and attachments after encoding. HDR and
+Dolby Vision require a defined color policy. Mux external subtitle files before
+approving the source. If GPU encoding is required, mount its output read-only
+and set `ORCHESTRATOR_GPU_OUTPUT_ROOT`. Use approved synthetic media to verify
+MKV, subtitle and audio playback on the intended clients before rollout.
+
+The machine-only routes `POST` and `GET /v1/tasks/{uuid}/publication` start
+and inspect publication. Telegram receipts are stored per file. The service
+checks the first byte and expected total size using the existing signed stream
+route, then writes an M3U playlist to Netoro and reads back its source and
+entries. Only `completed` exposes a media ID and source ID. Signed URLs and
+Telegram receipts stay on the host.
+
+After a lost Telegram response, `reconciliation_required` needs operator
+verification of the message in the configured upload chat. Keep the ledger and
+staging files. A lost Netoro response stays `netoro_pending` and a repeated
+`POST` reads Netoro for the task's source label and matching entries. It never
+blindly imports a second playlist. Leave the feature disabled during rollback
+and preserve both SQLite tables and the dedicated mounts.

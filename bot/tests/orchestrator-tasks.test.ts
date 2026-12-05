@@ -10,6 +10,7 @@ import Database from "better-sqlite3";
 import { readCatalog } from "../src/orchestrator/catalog.js";
 import { createBridge } from "../src/orchestrator/server.js";
 import { ApprovedDownloads } from "../src/orchestrator/tasks.js";
+import { ApprovedPublisher } from "../src/orchestrator/publish.js";
 
 const id = "00000000-0000-4000-8000-000000000001";
 const id2 = "00000000-0000-4000-8000-000000000002";
@@ -19,6 +20,8 @@ const sha256 = createHash("sha256").update(fixture).digest("hex");
 const origin = new URL("https://approved.example");
 const raw = { id: "fixture", title: "Fixture", type: "movie", rightsReference: "owned test fixture",
   files: [{ name, bytes: fixture.length, sha256 }] };
+const probe = { codec: "h264", width: 128, height: 128, duration: 1, hdr: false,
+  audio: [], subtitles: [], attachments: 0, direct: true };
 
 async function setup(t: TestContext, source = raw, fetchSource?: typeof fetch) {
   const root = await mkdtemp(path.join(tmpdir(), "netoro-download-"));
@@ -28,7 +31,7 @@ async function setup(t: TestContext, source = raw, fetchSource?: typeof fetch) {
   const db = new Database(":memory:");
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
   const catalog = readCatalog([source], origin);
-  const tasks = new ApprovedDownloads(db, { catalog, stageRoot, fixtureRoot, origin }, () => {}, fetchSource);
+  const tasks = new ApprovedDownloads(db, { catalog, stageRoot, fixtureRoot, origin }, () => {}, fetchSource, async () => probe);
   const request = { id, source_id: raw.id, revision: tasks.source(raw.id).revision };
   return { db, tasks, request, stageRoot, fixtureRoot };
 }
@@ -51,7 +54,7 @@ test("submits approved bytes once, scopes the manifest, and recovers a published
   assert.equal(tasks.submit(request).id, id);
   assert.throws(() => tasks.submit({ ...request, source_id: "wrong" }), /conflict/);
   const done = await waitFor(tasks, id, "downloaded");
-  assert.deepEqual(done.files, [{ path: `${id}/${name}`, bytes: fixture.length, sha256 }]);
+  assert.deepEqual(done.files, [{ path: `${id}/${name}`, bytes: fixture.length, sha256, probe }]);
   assert.deepEqual(await readFile(path.join(stageRoot, id, name)), fixture);
   assert.equal(done.event_id, `${id}:${done.version}`);
   assert.throws(() => tasks.cancel(id), /terminal/);
@@ -110,4 +113,77 @@ test("approved task routes are opt in and require the machine assertion", async 
   assert.equal(json.id, "fixture");
   assert.equal(json.rightsReference, undefined);
   assert.equal(json.files, undefined);
+});
+
+async function waitForPublication(publisher: ApprovedPublisher, expected: string) {
+  for (let i = 0; i < 100; i++) {
+    const value = publisher.status(id);
+    if (value.status === expected) return value;
+    await setTimeout(10);
+  }
+  assert.fail(`Publication never reached ${expected}`);
+}
+
+test("keeps Telegram receipts and reconciles a lost Netoro response without publishing twice", async t => {
+  const { db, tasks, request, fixtureRoot } = await setup(t);
+  await writeFile(path.join(fixtureRoot, name), fixture);
+  tasks.submit(request);
+  await waitFor(tasks, id, "downloaded");
+  const url = "https://stream.example/signed-fixture";
+  const evidence = { id: "00000000-0000-4000-8000-000000000003", sourceId: "00000000-0000-4000-8000-000000000004" };
+  let uploads=0, imports=0, readable=false;
+  const publisher = new ApprovedPublisher(db,tasks,{
+    send: async (file, filename) => {
+      assert.equal(filename,name);
+      assert.deepEqual(await readFile(file),fixture);
+      return ++uploads;
+    },
+    streamUrl: () => url,
+    verifyStream: async (link, bytes) => {
+      assert.equal(link,url);
+      assert.equal(bytes,fixture.length);
+      if (!readable) throw Error("Stream temporarily unavailable");
+    },
+    import: async (playlist,details) => {
+      assert.equal(details.label,`orchestrator-${id}`);
+      assert.match(playlist,/#EXTM3U/);
+      assert.ok(playlist.includes(url));
+      imports++;
+      throw Error("Connection closed after commit");
+    },
+    reconcile: async () => imports ? evidence : undefined,
+  });
+  publisher.start(id);
+  await waitForPublication(publisher,"retryable");
+  assert.equal(imports,0);
+  readable=true;
+  publisher.start(id);
+  await waitForPublication(publisher,"netoro_pending");
+  await setTimeout(20);
+  publisher.start(id);
+  const completed=await waitForPublication(publisher,"completed");
+  assert.equal(completed.media_id,evidence.id);
+  assert.equal(completed.source_id,evidence.sourceId);
+  assert.equal(uploads,1);
+  assert.equal(imports,1);
+  assert.ok(!JSON.stringify(completed).includes(url));
+});
+
+test("ambiguous Telegram response requires reconciliation without resending", async t => {
+  const { db, tasks, request, fixtureRoot } = await setup(t);
+  await writeFile(path.join(fixtureRoot, name), fixture);
+  tasks.submit(request);
+  await waitFor(tasks, id, "downloaded");
+  let attempts=0;
+  const publisher=new ApprovedPublisher(db,tasks,{
+    send: async () => { attempts++; throw Error("Lost Telegram response"); },
+    streamUrl: () => assert.fail("No Telegram receipt"),
+    verifyStream: async () => assert.fail("No Telegram receipt"),
+    import: async () => assert.fail("No verified stream"),
+    reconcile: async () => assert.fail("No verified stream"),
+  });
+  publisher.start(id);
+  await waitForPublication(publisher,"reconciliation_required");
+  assert.equal(publisher.start(id).status,"reconciliation_required");
+  assert.equal(attempts,1);
 });
