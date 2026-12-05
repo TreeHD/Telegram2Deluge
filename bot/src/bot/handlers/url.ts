@@ -4,8 +4,7 @@ import { getTrackers } from "../../qb/trackers.js";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
-import { Readable } from "node:stream";
+import { writeDownload } from "../../storage/download.js";
 
 const MAX_ACTIVE_URLS = 3;
 let activeUrls = 0;
@@ -112,12 +111,7 @@ async function downloadDirectUrl(ctx: BotContext, url: string) {
     if (!filename || filename === "." || filename === "..") filename = "download";
     fs.mkdirSync(taskDir, { recursive: true });
     const destPath = path.join(taskDir, filename);
-    const fileStream = fs.createWriteStream(destPath);
-
-    await pipeline(
-      Readable.fromWeb(response.body! as any),
-      fileStream
-    );
+    await writeDownload(response.body!, destPath);
 
     const fileSize = fs.statSync(destPath).size;
     const sizeMb = (fileSize / 1024 / 1024).toFixed(1);

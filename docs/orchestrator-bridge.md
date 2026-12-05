@@ -32,3 +32,64 @@ For remotely managed tunnels configure the same settings in Zero Trust. The Node
 Official Cloudflare references:
 - https://developers.cloudflare.com/tunnel/reference/origin-parameters/
 - https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/
+## Approved download tasks
+
+The optional task endpoints reuse the bot's streamed transfer code. Set
+`ORCHESTRATOR_TASKS_ENABLED=true` alongside `ORCHESTRATOR_BRIDGE_ENABLED=true`
+on the downloader host. Use the same machine-only Access application and JWT
+validating tunnel as the read-only bridge. Keep the bridge on loopback.
+
+Mount the operator-maintained catalog read-only and set `ORCHESTRATOR_CATALOG_FILE`
+to its container path. Set `ORCHESTRATOR_STAGE_ROOT` to a dedicated persistent
+mount outside the queue, downloads and processing mounts. Only the bot should
+have write access. The GPU host can mount the staged files read-only when it
+shares the same storage. Use `ORCHESTRATOR_FIXTURE_ROOT` for read-only files
+provided by the operator. For licensed network sources, set
+`ORCHESTRATOR_SOURCE_ORIGIN` to a single trusted HTTPS origin and add `sourcePath`
+to the file entry. Redirects are rejected. Use only material licensed for the
+intended downloading, processing, storage and sharing. The catalog should
+record the operator's evidence for each release.
+
+```json
+[
+  {
+    "id": "original-fixture",
+    "title": "Original fixture",
+    "type": "movie",
+    "rightsReference": "Internal reference to the source and license",
+    "files": [
+      {
+        "name": "fixture.mkv",
+        "bytes": 123456,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ]
+  }
+]
+```
+
+For a real entry, supply the exact byte count and SHA-256. For a series, include
+the `season` when applicable. You can include `tmdbId` for either media type.
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/v1/approved-sources/{id}` | Title, type, optional media identity and catalog revision |
+| POST | `/v1/tasks` | Submit `{id,source_id,revision}` and receive `202` for a new or identical task |
+| GET | `/v1/tasks/{uuid}` | Latest state and stable `event_id` for that state version |
+| DELETE | `/v1/tasks/{uuid}` | Cancel one submitted or downloading task |
+
+Only `downloaded` supplies a manifest. Each file has a task-relative path,
+byte count and SHA-256. The task has no Telegram upload or library evidence
+at this stage. The service persists its own task ownership in the existing
+SQLite database and leaves manual Bot jobs and qBittorrent untouched. Durable
+clients can reconcile through the exact task ID after timeout or restart.
+Interrupted transfers become eligible again after their lease expires.
+
+Staged files are retained for downstream work. After a process crash, an
+abandoned hidden `.partial` directory can be removed by the host operator
+after confirming its lease is stale. Preserve completed task directories
+until the downstream publish stage has verified the completed task.
+
+Disable `ORCHESTRATOR_TASKS_ENABLED` to restore the read-only routes after
+any active transfer has stopped. Keep the SQLite database and staged files
+when rolling back the deployment.

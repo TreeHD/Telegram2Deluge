@@ -22,4 +22,4 @@ jobs:
           cache-dependency-path: bot/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
-      - run: npx tsx --test tests/orchestrator.test.ts
+      - run: npx tsx --test tests/orchestrator*.test.ts
