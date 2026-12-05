@@ -64,6 +64,12 @@ test("submits approved bytes once, scopes the manifest, and recovers a published
   await rm(path.join(fixtureRoot, name));
   tasks.wake();
   assert.deepEqual((await waitFor(tasks, id, "downloaded")).files, done.files);
+
+  db.prepare("UPDATE orchestrator_downloads SET probe_json=NULL WHERE id=?").run(id);
+  const previousRelease = tasks.status(id);
+  assert.equal(previousRelease.status, "downloading");
+  assert.equal(previousRelease.files, undefined);
+  assert.deepEqual((await waitFor(tasks, id, "downloaded")).files,done.files);
 });
 
 test("rejects tampered fixture bytes without exposing a completed manifest", async t => {

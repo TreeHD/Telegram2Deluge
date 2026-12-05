@@ -105,7 +105,8 @@ export class ApprovedDownloads {
   status(id: string) {
     const row = this.read(id);
     if (!row) throw new TaskError(404, "Task not found");
-    if (row.status === "submitted" || (row.status === "downloading" && (row.lease_until ?? 0) <= Date.now())) this.wake();
+    if (row.status === "submitted" || (row.status === "downloading" && (row.lease_until ?? 0) <= Date.now()) ||
+        (row.status === "downloaded" && row.probe_json === null)) this.wake();
     return this.snapshot(row);
   }
 
@@ -144,10 +145,11 @@ export class ApprovedDownloads {
   private snapshot(row: Row) {
     const source = this.settings.catalog.get(row.source_id);
     if (row.status === "downloaded" && source?.revision !== row.revision) throw new TaskError(409, "Approved source revision changed");
+    const status = row.status === "downloaded" && row.probe_json === null ? "downloading" : row.status;
     const probes = this.probes(row);
-    const files = row.status === "downloaded" ? source?.files.map(({ name, bytes, sha256 }, index) =>
+    const files = status === "downloaded" ? source?.files.map(({ name, bytes, sha256 }, index) =>
       ({ path: `${row.id}/${name}`, bytes, sha256, probe: probes[index] })) : undefined;
-    return { id: row.id, source_id: row.source_id, status: row.status, version: row.version,
+    return { id: row.id, source_id: row.source_id, status, version: row.version,
       event_id: `${row.id}:${row.version}`, files };
   }
 
@@ -161,6 +163,7 @@ export class ApprovedDownloads {
     return this.db.prepare(`UPDATE orchestrator_downloads
       SET status='downloading',version=version+1,lease=?,lease_until=?
       WHERE id=(SELECT id FROM orchestrator_downloads WHERE status='submitted' OR (status='downloading' AND lease_until<=?)
+        OR (status='downloaded' AND probe_json IS NULL)
         ORDER BY created_at,id LIMIT 1)
         AND NOT EXISTS (SELECT 1 FROM orchestrator_downloads WHERE status='downloading' AND lease_until>?)
       RETURNING *`).get(lease, now + LEASE_TIME, now, now) as Row | undefined;
