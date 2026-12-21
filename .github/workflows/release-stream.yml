@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "stream-v*"
   workflow_dispatch:
 
 permissions:
@@ -53,7 +54,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/stream-v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
